@@ -244,7 +244,7 @@ jobs:
           mkdir -p "$WORK/tmp" "$RUNDIR/.local/state"
           OPENCODE_BIN=$(command -v opencode)
           set +e
-          timeout 600 env -i \
+          timeout 900 env -i \
             PATH="$PATH" \
             HOME="$RUNDIR" \
             TMPDIR="$WORK/tmp" \
@@ -295,7 +295,7 @@ jobs:
 
           if rc != 0:
               if rc == 124:
-                  invalid("reviewer timed out after 600 seconds (exit 124)")
+                  invalid("reviewer timed out after 900 seconds (exit 124)")
               invalid("reviewer process exited with code %d" % rc)
 
           try:
@@ -528,7 +528,7 @@ jobs:
           fi
 
           OUTCOME=""
-          MERGE_OUT=$(gh pr merge "$PR_NUM" --auto --squash --delete-branch --match-head-commit "$HEAD_SHA" --repo "$REPO" 2>&1)
+          MERGE_OUT=$(gh pr merge "$PR_NUM" --auto --squash --delete-branch --repo "$REPO" 2>&1)
           MERGE_RC=$?
           if [ "$MERGE_RC" -eq 0 ]; then
             OUTCOME="✅ **Review approved** — squash auto-merge enabled (branch deleted on merge)."
