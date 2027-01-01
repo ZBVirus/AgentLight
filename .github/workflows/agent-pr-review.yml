@@ -78,14 +78,16 @@ jobs:
           post_sticky() {
             local body_file="$1"
             local payload="$WORK/comment_payload.json"
-            jq -n --rawfile body "$body_file" '{body: $body}' > "$payload"
+            jq -n --rawfile body "$body_file" '{body: $body}' > "$payload" || return 1
             local id
-            id=$(gh api "repos/$REPO/issues/$PR_NUM/comments" --paginate --jq '.[] | select(.body | contains("<!-- pr-gate -->")) | .id' | head -n1)
+            if ! id=$(gh api "repos/$REPO/issues/$PR_NUM/comments" --paginate --jq '.[] | select(.body | contains("<!-- pr-gate -->")) | .id' | head -n1); then
+              return 1
+            fi
             if [ -n "$id" ]; then
-              gh api -X PATCH "repos/$REPO/issues/comments/$id" --input "$payload" > /dev/null
+              gh api -X PATCH "repos/$REPO/issues/comments/$id" --input "$payload" > /dev/null || return 1
               echo "Updated sticky comment $id on PR #$PR_NUM"
             else
-              gh api -X POST "repos/$REPO/issues/$PR_NUM/comments" --input "$payload" > /dev/null
+              gh api -X POST "repos/$REPO/issues/$PR_NUM/comments" --input "$payload" > /dev/null || return 1
               echo "Created sticky comment on PR #$PR_NUM"
             fi
           }
@@ -119,6 +121,12 @@ jobs:
             exit 1
           fi
 
+      - name: Install OpenCode CLI (pinned)
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          npm_config_userconfig="$RUNNER_TEMP/pr-gate-empty-npmrc" npm install -g @opencode/cli@2.7.0
+
       - name: Check out PR head for read-only context
         uses: actions/checkout@v4
         with:
@@ -126,14 +134,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install OpenCode CLI (pinned)
-        run: npm install -g @opencode/cli@2.7.0
-
       - name: Run headless review
         env:
           DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
         run: |
-          set -uo pipefail
+          set -euo pipefail
           WORK="$RUNNER_TEMP/pr-gate"
           RUNDIR="$WORK/opencode-home"
           mkdir -p "$RUNDIR/.config/opencode" "$RUNDIR/.local/share" "$RUNDIR/.cache"
@@ -157,8 +162,40 @@ jobs:
               { "action": "edit", "resource": "*", "effect": "deny" },
               { "action": "shell", "resource": "*", "effect": "deny" },
               { "action": "subagent", "resource": "*", "effect": "deny" },
-              { "action": "skill", "resource": "*", "effect": "deny" }
-            ]
+              { "action": "task", "resource": "*", "effect": "deny" },
+              { "action": "skill", "resource": "*", "effect": "deny" },
+              { "action": "webfetch", "resource": "*", "effect": "deny" },
+              { "action": "websearch", "resource": "*", "effect": "deny" },
+              { "action": "browser", "resource": "*", "effect": "deny" },
+              { "action": "todowrite", "resource": "*", "effect": "deny" },
+              { "action": "question", "resource": "*", "effect": "deny" }
+            ],
+            "permission": {
+              "edit": "deny",
+              "bash": "deny",
+              "task": "deny",
+              "skill": "deny",
+              "webfetch": "deny",
+              "websearch": "deny",
+              "todowrite": "deny",
+              "question": "deny",
+              "read": "allow",
+              "glob": "allow",
+              "grep": "allow",
+              "list": "allow"
+            },
+            "tools": {
+              "bash": false,
+              "edit": false,
+              "write": false,
+              "patch": false,
+              "skill": false,
+              "task": false,
+              "webfetch": false,
+              "websearch": false,
+              "todowrite": false,
+              "question": false
+            }
           }
           JSON
 
@@ -183,6 +220,7 @@ jobs:
           - Every blocking finding must cite the exact file path and an approximate changed line number from the diff, and explain concretely what is wrong and why it blocks merge.
           - Do not invent problems and do not request changes without concrete blocking findings.
           - If you are unsure whether something is a real defect, verify it using read-only file reads/searches; if it remains speculative, do not block on it.
+          - Do not use web search, external lookups, or skills. Work only from this prompt, the diff, and files in the checked-out repository. Keep the investigation focused (a few targeted reads are usually enough) and finish with the JSON verdict.
 
           Your final answer must be ONLY a single JSON object with exactly this shape (no prose, no markdown fences around it):
           {"verdict":"approve"|"changes_requested","summary":"<1-3 sentence summary>","blocking":[{"file":"<path>","line":<number>,"issue":"<what is wrong and why it blocks>"}]}
@@ -364,18 +402,35 @@ jobs:
               write("status", "changes_requested")
           PY
 
-          python3 "$WORK/parse.py" "$WORK"
-          STATUS=$(cat "$WORK/status")
+          if ! python3 "$WORK/parse.py" "$WORK"; then
+            printf 'invalid' > "$WORK/status"
+            printf 'review evaluator failed to process the reviewer output' > "$WORK/failure.txt"
+            printf '<!-- pr-gate -->\n## 🤖 PR Gate review\n\n' > "$WORK/review.md"
+          fi
+          STATUS=$(cat "$WORK/status" 2>/dev/null || echo invalid)
+          case "$STATUS" in
+            approve|changes_requested|invalid) ;;
+            *)
+              STATUS=invalid
+              printf 'review evaluator returned an unknown status' > "$WORK/failure.txt"
+              ;;
+          esac
+          if [ ! -s "$WORK/review.md" ]; then
+            printf '<!-- pr-gate -->\n## 🤖 PR Gate review\n\n' > "$WORK/review.md"
+          fi
           # shellcheck source=/dev/null
-          . "$WORK/sticky.sh"
+          if ! . "$WORK/sticky.sh"; then
+            echo "::error::failed to load sticky comment helper"
+            exit 1
+          fi
 
           if [ "$STATUS" = "invalid" ]; then
-            REASON=$(cat "$WORK/failure.txt")
+            REASON=$(cat "$WORK/failure.txt" 2>/dev/null || echo "review evaluation failed")
             {
               cat "$WORK/review.md"
               printf '\n---\n❌ **Infrastructure/review failed** — %s\n\nThe check is blocking. Re-run the review (do not merge until it passes).\n' "$REASON"
             } > "$WORK/comment.md"
-            post_sticky "$WORK/comment.md"
+            post_sticky "$WORK/comment.md" || { echo "::error::Failed to post sticky comment."; exit 1; }
             echo "::error::PR gate review failed: $REASON"
             exit 1
           fi
@@ -385,7 +440,7 @@ jobs:
               cat "$WORK/review.md"
               printf '\n---\n❌ **Changes requested** — fix the blocking findings and push. A new push triggers a new review.\n'
             } > "$WORK/comment.md"
-            post_sticky "$WORK/comment.md"
+            post_sticky "$WORK/comment.md" || { echo "::error::Failed to post sticky comment."; exit 1; }
             echo "::error::PR gate requested changes."
             exit 1
           fi
@@ -396,20 +451,34 @@ jobs:
               cat "$WORK/review.md"
               printf '\n---\n✅ **Review approved (manual dispatch)** — auto-merge is not managed by manual dispatch runs. Merge manually once the required check on the PR head passes.\n'
             } > "$WORK/comment.md"
-            post_sticky "$WORK/comment.md"
+            post_sticky "$WORK/comment.md" || { echo "::error::Failed to post sticky comment."; exit 1; }
             echo "PR gate approved (workflow_dispatch; no auto-merge)."
             exit 0
           fi
 
-          GATE_FILES=$(gh api --paginate "repos/$REPO/pulls/$PR_NUM/files?per_page=100" --jq '.[].filename' | grep -E '^(\.github/workflows/|\.github/pr-gate|\.github/CODEOWNERS$)' || true)
+          GATE_QUERY_FAILED=0
+          if ! FILES_RAW=$(gh api --paginate "repos/$REPO/pulls/$PR_NUM/files?per_page=100" --jq '.[] | (.filename, (.previous_filename // empty))'); then
+            GATE_QUERY_FAILED=1
+            FILES_RAW=""
+          fi
+          if [ "$GATE_QUERY_FAILED" -eq 1 ]; then
+            {
+              cat "$WORK/review.md"
+              printf '\n---\n❌ **Infrastructure/review failed** — could not list the PR changed files to apply the gate-file guard. The check is blocking; re-run the review.\n'
+            } > "$WORK/comment.md"
+            post_sticky "$WORK/comment.md" || { echo "::error::Failed to post sticky comment."; exit 1; }
+            echo "::error::Could not list PR changed files for the gate-file guard."
+            exit 1
+          fi
+          GATE_FILES=$(printf '%s\n' "$FILES_RAW" | grep -E '^(\.github/workflows/|\.github/pr-gate|\.github/CODEOWNERS$)' || true)
           if [ -n "$GATE_FILES" ]; then
             {
               cat "$WORK/review.md"
               printf '\n**Gate-file changes detected** (human merge required):\n\n'
-              printf '%s\n' "$GATE_FILES" | sed 's/^/- `/; s/$/`/'
+              printf '%s\n' "$GATE_FILES" | sort -u | sed 's/^/- `/; s/$/`/'
               printf '\n---\n✅ **Review approved** — auto-merge was NOT enabled because this PR changes gate files (`.github/workflows/**`, `.github/pr-gate*`, or `.github/CODEOWNERS`). A human merge is required.\n'
             } > "$WORK/comment.md"
-            post_sticky "$WORK/comment.md"
+            post_sticky "$WORK/comment.md" || { echo "::error::Failed to post sticky comment."; exit 1; }
             echo "PR gate approved; gate-file changes present, skipping auto-merge."
             exit 0
           fi
@@ -439,6 +508,6 @@ jobs:
             cat "$WORK/review.md"
             printf '\n---\n%s\n' "$OUTCOME"
           } > "$WORK/comment.md"
-          post_sticky "$WORK/comment.md"
+          post_sticky "$WORK/comment.md" || { echo "::error::Failed to post sticky comment."; exit 1; }
           echo "PR gate approved."
           exit 0
