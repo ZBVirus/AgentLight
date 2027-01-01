@@ -25,7 +25,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
-      GH_TOKEN: ${{ github.token }}
       REPO: ${{ github.repository }}
       EVENT_NAME: ${{ github.event_name }}
       EVENT_PR: ${{ github.event.pull_request.number }}
@@ -43,6 +42,8 @@ jobs:
 
       - name: Resolve PR, fetch diff, validate size
         id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           WORK="$RUNNER_TEMP/pr-gate"
@@ -168,36 +169,28 @@ jobs:
               { "action": "websearch", "resource": "*", "effect": "deny" },
               { "action": "browser", "resource": "*", "effect": "deny" },
               { "action": "todowrite", "resource": "*", "effect": "deny" },
-              { "action": "question", "resource": "*", "effect": "deny" }
-            ],
-            "permission": {
-              "edit": "deny",
-              "bash": "deny",
-              "task": "deny",
-              "skill": "deny",
-              "webfetch": "deny",
-              "websearch": "deny",
-              "todowrite": "deny",
-              "question": "deny",
-              "read": "allow",
-              "glob": "allow",
-              "grep": "allow",
-              "list": "allow"
-            },
-            "tools": {
-              "bash": false,
-              "edit": false,
-              "write": false,
-              "patch": false,
-              "skill": false,
-              "task": false,
-              "webfetch": false,
-              "websearch": false,
-              "todowrite": false,
-              "question": false
-            }
+              { "action": "question", "resource": "*", "effect": "deny" },
+              { "action": "external_directory", "resource": "*", "effect": "deny" },
+              { "action": "read", "resource": "*", "effect": "deny" },
+              { "action": "read", "resource": "__WORKSPACE__/**", "effect": "allow" },
+              { "action": "glob", "resource": "*", "effect": "deny" },
+              { "action": "glob", "resource": "__WORKSPACE__/**", "effect": "allow" },
+              { "action": "grep", "resource": "*", "effect": "deny" },
+              { "action": "grep", "resource": "__WORKSPACE__/**", "effect": "allow" },
+              { "action": "list", "resource": "*", "effect": "deny" },
+              { "action": "list", "resource": "__WORKSPACE__/**", "effect": "allow" }
+            ]
           }
           JSON
+          python3 - "$RUNDIR/.config/opencode/opencode.json" "$GITHUB_WORKSPACE" <<'PYCFG'
+          import json
+          import sys
+
+          path, workspace = sys.argv[1], sys.argv[2]
+          text = open(path, encoding="utf-8").read().replace("__WORKSPACE__", workspace)
+          json.loads(text)
+          open(path, "w", encoding="utf-8").write(text)
+          PYCFG
 
           {
             cat <<'PROMPT_EOF'
@@ -231,18 +224,26 @@ jobs:
             printf '\n=== END UNTRUSTED PR DIFF ===\n'
           } > "$WORK/prompt.txt"
 
-          # Do not let PR-controlled project config or nested agent config load.
+          # Do not let PR-controlled project config, nested agent config, or symlinks escape the checkout.
           cd "$GITHUB_WORKSPACE"
           rm -f opencode.json opencode.jsonc
           rm -rf .opencode
-          unset OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT
+          find . -type l -delete
+          unset OPENCODE_CONFIG OPENCODE_CONFIG_CONTENT OPENCODE_CONFIG_DIR
 
+          mkdir -p "$WORK/tmp" "$RUNDIR/.local/state"
+          OPENCODE_BIN=$(command -v opencode)
           set +e
-          HOME="$RUNDIR" \
-          XDG_CONFIG_HOME="$RUNDIR/.config" \
-          XDG_DATA_HOME="$RUNDIR/.local/share" \
-          XDG_CACHE_HOME="$RUNDIR/.cache" \
-          timeout 600 opencode run --standalone --model "deepseek/deepseek-flash#high" --format json \
+          timeout 600 env -i \
+            PATH="$PATH" \
+            HOME="$RUNDIR" \
+            TMPDIR="$WORK/tmp" \
+            XDG_CONFIG_HOME="$RUNDIR/.config" \
+            XDG_DATA_HOME="$RUNDIR/.local/share" \
+            XDG_CACHE_HOME="$RUNDIR/.cache" \
+            XDG_STATE_HOME="$RUNDIR/.local/state" \
+            DEEPSEEK_API_KEY="$DEEPSEEK_API_KEY" \
+            "$OPENCODE_BIN" run --standalone --model "deepseek/deepseek-flash#high" --format json \
             < "$WORK/prompt.txt" > "$WORK/out.jsonl" 2> "$WORK/opencode.err"
           RC=$?
           set -e
@@ -251,6 +252,8 @@ jobs:
           exit 0
 
       - name: Evaluate verdict and gate
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
           WORK="$RUNNER_TEMP/pr-gate"
@@ -456,6 +459,17 @@ jobs:
             exit 0
           fi
 
+          CURRENT_HEAD=$(gh pr view "$PR_NUM" --repo "$REPO" --json headRefOid --jq .headRefOid 2>/dev/null || true)
+          if [ "$CURRENT_HEAD" != "$HEAD_SHA" ]; then
+            {
+              cat "$WORK/review.md"
+              printf '\n---\n❌ **Review failed (head changed)** — the PR head moved from `%s` to `%s` while this review ran, so approval was not applied and auto-merge was not enabled. A new review runs for the new head; do not merge this commit on stale approval.\n' "$HEAD_SHA" "${CURRENT_HEAD:-unknown}"
+            } > "$WORK/comment.md"
+            post_sticky "$WORK/comment.md" || { echo "::error::Failed to post sticky comment."; exit 1; }
+            echo "::error::PR head changed during review; failing closed."
+            exit 1
+          fi
+
           GATE_QUERY_FAILED=0
           if ! FILES_RAW=$(gh api --paginate "repos/$REPO/pulls/$PR_NUM/files?per_page=100" --jq '.[] | (.filename, (.previous_filename // empty))'); then
             GATE_QUERY_FAILED=1
@@ -472,11 +486,31 @@ jobs:
           fi
           GATE_FILES=$(printf '%s\n' "$FILES_RAW" | grep -E '^(\.github/workflows/|\.github/pr-gate|\.github/CODEOWNERS$)' || true)
           if [ -n "$GATE_FILES" ]; then
+            AUTO_STATE=$(gh pr view "$PR_NUM" --repo "$REPO" --json autoMergeRequest --jq '.autoMergeRequest != null' 2>/dev/null || echo error)
+            if [ "$AUTO_STATE" = "true" ]; then
+              if ! gh pr merge "$PR_NUM" --disable-auto --repo "$REPO" > /dev/null 2>&1; then
+                {
+                  cat "$WORK/review.md"
+                  printf '\n---\n❌ **Infrastructure/review failed** — could not disable an existing auto-merge for this gate-file PR, so a human merge cannot be guaranteed. The check is blocking; re-run the review.\n'
+                } > "$WORK/comment.md"
+                post_sticky "$WORK/comment.md" || { echo "::error::Failed to post sticky comment."; exit 1; }
+                echo "::error::Could not disable existing auto-merge for gate-file PR."
+                exit 1
+              fi
+            elif [ "$AUTO_STATE" != "false" ]; then
+              {
+                cat "$WORK/review.md"
+                printf '\n---\n❌ **Infrastructure/review failed** — could not read the auto-merge state for this gate-file PR. The check is blocking; re-run the review.\n'
+              } > "$WORK/comment.md"
+              post_sticky "$WORK/comment.md" || { echo "::error::Failed to post sticky comment."; exit 1; }
+              echo "::error::Could not read auto-merge state for gate-file PR."
+              exit 1
+            fi
             {
               cat "$WORK/review.md"
               printf '\n**Gate-file changes detected** (human merge required):\n\n'
               printf '%s\n' "$GATE_FILES" | sort -u | sed 's/^/- `/; s/$/`/'
-              printf '\n---\n✅ **Review approved** — auto-merge was NOT enabled because this PR changes gate files (`.github/workflows/**`, `.github/pr-gate*`, or `.github/CODEOWNERS`). A human merge is required.\n'
+              printf '\n---\n✅ **Review approved** — auto-merge is NOT enabled because this PR changes gate files (`.github/workflows/**`, `.github/pr-gate*`, or `.github/CODEOWNERS`). A human merge is required.\n'
             } > "$WORK/comment.md"
             post_sticky "$WORK/comment.md" || { echo "::error::Failed to post sticky comment."; exit 1; }
             echo "PR gate approved; gate-file changes present, skipping auto-merge."
@@ -484,7 +518,7 @@ jobs:
           fi
 
           OUTCOME=""
-          MERGE_OUT=$(gh pr merge "$PR_NUM" --auto --squash --delete-branch --repo "$REPO" 2>&1)
+          MERGE_OUT=$(gh pr merge "$PR_NUM" --auto --squash --delete-branch --match-head-commit "$HEAD_SHA" --repo "$REPO" 2>&1)
           MERGE_RC=$?
           if [ "$MERGE_RC" -eq 0 ]; then
             OUTCOME="✅ **Review approved** — squash auto-merge enabled (branch deleted on merge)."
@@ -492,7 +526,7 @@ jobs:
             echo "gh pr merge --auto failed (rc=$MERGE_RC): $MERGE_OUT"
             ALL_GREEN=$(gh pr view "$PR_NUM" --repo "$REPO" --json statusCheckRollup --jq '[ .statusCheckRollup[] as $c | if ($c.name // null) != null then (if $c.name == "agent-pr-review" and $c.status != "COMPLETED" then true else (["SUCCESS","NEUTRAL","SKIPPED"] | index($c.conclusion // "")) != null end) else (["SUCCESS"] | index($c.state // "")) != null end ] | all' 2>/dev/null || echo false)
             if [ "$ALL_GREEN" = "true" ]; then
-              FALLBACK_OUT=$(gh pr merge "$PR_NUM" --squash --delete-branch --repo "$REPO" 2>&1)
+              FALLBACK_OUT=$(gh pr merge "$PR_NUM" --squash --delete-branch --match-head-commit "$HEAD_SHA" --repo "$REPO" 2>&1)
               FALLBACK_RC=$?
               if [ "$FALLBACK_RC" -eq 0 ]; then
                 OUTCOME="✅ **Review approved** — squash merged (auto-merge was rejected and all head checks were green)."
