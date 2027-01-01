@@ -18,6 +18,8 @@ permissions:
   contents: write
   pull-requests: write
   issues: write
+  checks: read
+  statuses: read
 
 jobs:
   agent-pr-review:
@@ -91,7 +93,7 @@ jobs:
             local payload="$WORK/comment_payload.json"
             jq -n --rawfile body "$body_file" '{body: $body}' > "$payload" || return 1
             local id
-            if ! id=$(gh api "repos/$REPO/issues/$PR_NUM/comments" --paginate --jq '.[] | select(.body | contains("<!-- pr-gate -->")) | .id' | head -n1); then
+            if ! id=$(gh api --paginate "repos/$REPO/issues/$PR_NUM/comments?per_page=100" --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | contains("<!-- pr-gate -->"))) | .id' | sed -n '1p'); then
               return 1
             fi
             if [ -n "$id" ]; then
@@ -103,6 +105,21 @@ jobs:
             fi
           }
           SH
+
+          BINARY_COUNT=$(grep -c -E '^Binary files .* differ$|^GIT binary patch$' "$WORK/pr.diff" || true)
+          if [ "$BINARY_COUNT" -gt 0 ]; then
+            {
+              printf '<!-- pr-gate -->\n'
+              printf '## 🤖 PR Gate review\n\n'
+              printf '⚠️ **Binary changes are not supported** — this diff contains %s binary file change(s), which cannot be size-checked or reviewed as text.\n\n' "$BINARY_COUNT"
+              printf 'Please split out or remove binary files, or request a human review.\n\n'
+              printf -- '---\n❌ **Review failed** — binary changes are outside the automated size/content gate.\n'
+            } > "$WORK/comment.md"
+            . "$WORK/sticky.sh"
+            post_sticky "$WORK/comment.md"
+            echo "::error::Binary changes present; automated review rejected."
+            exit 1
+          fi
 
           if [ "$BYTES" -eq 0 ]; then
             {
